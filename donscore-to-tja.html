@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>どんすこあ → TJA 変換</title>
+<style>
+:root{--bg:#f6f4f1;--panel:#fff;--ink:#1f1b18;--sub:#6b625b;--line:#d9d3cc;--accent:#c4382c;--accent-ink:#fff;--warn:#8a5a00;--warn-bg:#fff4d6}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1716;--panel:#242020;--ink:#efeae5;--sub:#a39a92;--line:#3b3534;--accent:#e2574a;--accent-ink:#1a1716;--warn:#f0c674;--warn-bg:#3a3020}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.6 "Hiragino Sans","Yu Gothic UI","Meiryo",sans-serif}
+main{max-width:1200px;margin:0 auto;padding:20px 16px 40px}
+h1{font-size:20px;margin:0 0 4px}
+p.lead{margin:0 0 16px;color:var(--sub)}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+@media (max-width:820px){.grid{grid-template-columns:1fr}}
+section{background:var(--panel);border:1px solid var(--line);border-radius:6px;padding:12px}
+h2{font-size:15px;margin:0 0 8px}
+textarea{width:100%;height:380px;resize:vertical;font:13px/1.4 "Cascadia Mono",Consolas,"SF Mono",monospace;white-space:pre;overflow:auto;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:8px}
+textarea.drag{outline:2px dashed var(--accent)}
+.row{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:8px 0}
+label.f{display:flex;gap:6px;align-items:center;color:var(--sub);font-size:13px}
+input[type=text]{font:inherit;font-size:13px;padding:3px 6px;width:9em;background:var(--bg);color:var(--ink);border:1px solid var(--line);border-radius:4px}
+button{font:inherit;font-size:14px;padding:5px 12px;border:1px solid var(--line);border-radius:4px;background:var(--panel);color:var(--ink);cursor:pointer}
+button.main{background:var(--accent);color:var(--accent-ink);border-color:var(--accent)}
+button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+#warns{margin:8px 0 0;padding:0;list-style:none;font-size:13px}
+#warns li{background:var(--warn-bg);color:var(--warn);padding:4px 8px;border-radius:4px;margin-top:4px}
+#status{color:var(--sub);font-size:13px}
+</style>
+</head>
+<body>
+<main>
+<h1>どんすこあ → TJA 変換</h1>
+<p class="lead">TJA Toolsが書き出した譜面画像（PNG）か、どんすこあのテキストをTJAに戻します。PNGは入力欄にドラッグ＆ドロップできます。</p>
+<div class="grid">
+<section>
+<h2>どんすこあ</h2>
+<div class="row">
+<input id="file" type="file" accept=".png,.txt,text/plain,image/png" hidden>
+<button id="pick">PNG / txt を選ぶ</button>
+<span id="status"></span>
+</div>
+<textarea id="src" wrap="off" spellcheck="false" placeholder="ここにどんすこあのテキストを貼り付けるか、PNG / txt をドロップ"></textarea>
+<div class="row">
+<label class="f">分岐条件 <input id="cond" type="text" value="p,90,98"></label>
+<label class="f">OFFSET <input id="offset" type="text" value="0"></label>
+<label class="f">WAVE <input id="wave" type="text" value=""></label>
+<label class="f">BPM <input id="bpm" type="text" value="" placeholder="自動"></label>
+</div>
+</section>
+<section>
+<h2>TJA</h2>
+<div class="row">
+<button id="copy" class="main">コピー</button>
+<button id="save">.tja で保存</button>
+<label class="f"><input id="bom" type="checkbox" checked>UTF-8 (BOM付き)</label>
+</div>
+<textarea id="dst" wrap="off" spellcheck="false" readonly></textarea>
+<ul id="warns"></ul>
+</section>
+</div>
+</main>
+<script>
+'use strict';
+const BR = ['N', 'E', 'M'];
+const gcd = (a, b) => (b === 0 ? a : gcd(b, a % b));
+const lcm = (a, b) => (a / gcd(a, b)) * b;
+
+function parseDonscore(text, warns) {
+  const lines = text.replace(/^\uFEFF/, '').split(/\r\n|\r|\n/);
+  const info = { title: '', difficulty: '', level: '' };
+  const measures = [];
+  let set = ['N'], meter = [4, 4], beatchar = 4;
+  let pend = { events: [], newline: false };
+  const unknown = new Set();
+
+  for (let i = 0; i < lines.length;) {
+    const raw = lines[i++];
+    if (raw.charAt(0) === '#') {
+      const mm = raw.slice(1).match(/^(\S+)(?:\s+([\s\S]*))?$/);
+      if (!mm) continue;
+      const name = mm[1].toLowerCase(), rest = mm[2] || '';
+      const args = rest.trim().split(/\s+/).filter(Boolean);
+      switch (name) {
+        case 'title': info.title = rest.trim(); break;
+        case 'difficulty': info.difficulty = rest.trim(); break;
+        case 'level': info.level = rest.trim(); break;
+        case 'branch': {
+          const s = BR.filter((b, k) => args[0] && args[0][k] === 'o');
+          set = s.length ? s : ['N'];
+          break;
+        }
+        case 'newline': pend.newline = true; break;
+        case 'meter': {
+          const d = +args[0], n = +args[1];
+          if (d > 0 && n > 0) meter = [d, n]; else warns.push('#meter の値が不正です: ' + raw);
+          break;
+        }
+        case 'beatchar': { const k = +args[0]; if (k > 0) beatchar = k; break; }
+        case 'begingogo': case 'endgogo': case 'barlineon': case 'barlineoff': case 'bpm': case 'hs': {
+          let value = null, k = 0, mask = null;
+          const nums = [];
+          if (name === 'bpm' || name === 'hs') { value = args[0]; k = 1; }
+          for (; k < args.length; k++) {
+            if (/^[ox]{3}$/.test(args[k])) mask = args[k]; else nums.push(+args[k]);
+          }
+          pend.events.push({ name, value, split: nums[0], pos: nums[1], mask });
+          break;
+        }
+        default:
+          if (!unknown.has(name)) { unknown.add(name); warns.push('未対応のコマンドを無視しました: #' + name); }
+      }
+    } else if (raw.length === 0) {
+      continue;
+    } else {
+      const rows = [raw];
+      while (rows.length < set.length && i < lines.length && lines[i].charAt(0) !== '#') rows.push(lines[i++]);
+      if (rows.length < set.length) warns.push('分岐の行数が足りない小節があります');
+      const D = meter[0], N = meter[1];
+      let L = beatchar * N;
+      rows.forEach(r => { L = Math.max(L, r.length); });
+      const m = { D, N, L, set: set.slice(), rows: {}, newline: pend.newline, evs: [] };
+      set.forEach((b, k) => { if (rows[k] !== undefined) m.rows[b] = rows[k].padEnd(L, ' '); });
+      for (const e of pend.events) {
+        let num = 0, den = 1;
+        if (e.split > 0 && e.pos > 0) {
+          num = e.pos * D; den = e.split * 4 * N;
+          const g = gcd(num, den); num /= g; den /= g;
+        }
+        m.evs.push({ name: e.name, value: e.value, mask: e.mask, num, den });
+      }
+      measures.push(m);
+      pend = { events: [], newline: false };
+    }
+  }
+  if (pend.events.length) warns.push('最後の小節の後ろにあるコマンドは無視しました');
+  return { info, measures };
+}
+
+function convertNotes(measures, warns) {
+  const MAP = { o: '1', x: '2', O: '3', X: '4', B: 'C' };
+  const sp = new Set();
+  const bad = new Set();
+  for (const bt of BR) {
+    let st = null;
+    const ends = [];
+    const finish = s => {
+      const mt = s.text.match(/^([@kdbp])(\d+)/);
+      let type = '9', count = 0;
+      if (mt) { type = mt[1] === '@' ? '7' : '9'; count = parseInt(mt[2], 10); if ('dbp'.includes(mt[1])) sp.add(mt[1]); }
+      else warns.push('風船の打数を読み取れませんでした（0打にしました）');
+      s.cell[s.j] = type;
+      s.list.push({ j: s.j, count });
+    };
+    measures.forEach(m => {
+      const src = m.rows[bt];
+      if (!src) return;
+      m.out = m.out || {}; m.balloons = m.balloons || {};
+      const out = (m.out[bt] = new Array(m.L).fill('0'));
+      const list = (m.balloons[bt] = []);
+      for (let j = 0; j < m.L; j++) {
+        const ch = src.charAt(j);
+        if (st) {
+          if (ch === st.end) { if (st.bal) finish(st); ends.push({ m, j }); st = null; }
+          else if (st.bal && ch !== ' ' && ch !== '=') st.text += ch;
+          continue;
+        }
+        if (MAP[ch]) out[j] = MAP[ch];
+        else if (ch === '<') { out[j] = '5'; st = { end: '>' }; }
+        else if (ch === '(') { out[j] = '6'; st = { end: ')' }; }
+        else if (ch === '[') { out[j] = '7'; st = { end: ']', bal: true, text: '', cell: out, j, list }; }
+        else if (ch !== ' ' && !bad.has(ch)) { bad.add(ch); warns.push('未対応の文字を空白として扱いました: ' + ch); }
+      }
+    });
+    if (st) { warns.push('終わっていない連打・風船があります（' + bt + '）'); if (st.bal) finish(st); }
+    // どんすこあの終端は TJA の「8」より1マス手前にある
+    for (const e of ends) {
+      const idx = measures.indexOf(e.m);
+      let tm = e.m, tj = e.j + 1;
+      if (tj >= e.m.L) { tm = measures[idx + 1]; tj = 0; }
+      if (tm && tm.out && tm.out[bt] && tm.out[bt][tj] === '0') tm.out[bt][tj] = '8';
+      else { e.m.out[bt][e.j] = '8'; warns.push('連打の終端を1マス手前に置きました（直後に音符か小節の終わりがあります）'); }
+    }
+  }
+  return sp;
+}
+
+function prepareMeasure(m, warns) {
+  let need = 1;
+  for (const e of m.evs) {
+    if (e.num >= e.den) { warns.push('小節の外を指すイベント位置を先頭に直しました'); e.num = 0; e.den = 1; }
+    if (e.num > 0) need = lcm(need, e.den);
+  }
+  m.Lx = lcm(m.L, need);
+  if (m.Lx > 16384) { warns.push('イベント位置の分解能が大きすぎるため丸めました'); m.Lx = m.L; }
+  m.evs.forEach(e => { e.idx = Math.round((e.num * m.Lx) / e.den); });
+}
+
+function measureLines(m, b, st) {
+  const k = m.Lx / m.L;
+  const src = m.out[b];
+  const data = new Array(m.Lx).fill('0');
+  for (let j = 0; j < m.L; j++) if (src[j] !== '0') data[j * k] = src[j];
+  const bi = BR.indexOf(b);
+  const evs = m.evs.filter(e => !e.mask || e.mask[bi] === 'o').slice().sort((a, c) => a.idx - c.idx);
+  let g = m.Lx;
+  data.forEach((c, i) => { if (c !== '0') g = gcd(g, i); });
+  evs.forEach(e => { g = gcd(g, e.idx); });
+  const cd = data.filter((c, i) => i % g === 0);
+  const lines = [];
+  if (m.newline) lines.push('#NEWLINE');
+  if (st.meter[0] !== m.D || st.meter[1] !== m.N) { lines.push('#MEASURE ' + m.N + '/' + m.D); st.meter = [m.D, m.N]; }
+  let cur = 0;
+  for (const e of evs) {
+    const at = e.idx / g;
+    if (at > cur) { lines.push(cd.slice(cur, at).join('')); cur = at; }
+    switch (e.name) {
+      case 'begingogo': lines.push('#GOGOSTART'); break;
+      case 'endgogo': lines.push('#GOGOEND'); break;
+      case 'barlineon': lines.push('#BARLINEON'); break;
+      case 'barlineoff': lines.push('#BARLINEOFF'); break;
+      case 'bpm': lines.push('#BPMCHANGE ' + e.value); break;
+      case 'hs': lines.push('#SCROLL ' + e.value); break;
+    }
+  }
+  lines.push(cd.slice(cur).join('') + ',');
+  return lines;
+}
+
+function donscoreToTja(text, opt) {
+  opt = opt || {};
+  const warns = [];
+  const { info, measures } = parseDonscore(text, warns);
+  if (!measures.length) { warns.push('譜面の行が見つかりません'); return { tja: '', warns }; }
+
+  // 先頭の #bpm（位置0）は BPM ヘッダとして扱う
+  let firstBpm = null;
+  const e0 = measures[0].evs;
+  const bi0 = e0.findIndex(e => e.name === 'bpm' && e.num === 0);
+  if (bi0 >= 0) { firstBpm = e0[bi0].value; e0.splice(bi0, 1); }
+
+  const sp = convertNotes(measures, warns);
+  measures.forEach(m => prepareMeasure(m, warns));
+
+  const body = [], balloons = [];
+  const st = { meter: [4, 4] };
+  const cond = opt.cond || 'p,90,98';
+  for (let idx = 0; idx < measures.length;) {
+    const m = measures[idx];
+    if (m.set.length > 1) {
+      const key = m.set.join('');
+      let end = idx;
+      while (end + 1 < measures.length && measures[end + 1].set.join('') === key) end++;
+      const grp = measures.slice(idx, end + 1);
+      body.push('#BRANCHSTART ' + cond);
+      const start = st.meter;
+      let after = start;
+      for (const b of m.set) {
+        body.push('#' + b);
+        const s2 = { meter: start };
+        for (const gm of grp) {
+          body.push(...measureLines(gm, b, s2));
+          (gm.balloons[b] || []).forEach(x => balloons.push(x.count));
+        }
+        after = s2.meter;
+      }
+      st.meter = after;
+      body.push('#BRANCHEND');
+      idx = end + 1;
+    } else {
+      const b = m.set[0];
+      if (!m.out || !m.out[b]) { warns.push('データのない小節をとばしました'); idx++; continue; }
+      body.push(...measureLines(m, b, st));
+      (m.balloons[b] || []).forEach(x => balloons.push(x.count));
+      idx++;
+    }
+  }
+
+  // ヘッダ
+  let title = info.title, course = 'Oni', levelUra = false;
+  const diff = info.difficulty;
+  if (diff === 'かんたん') course = 'Easy';
+  else if (diff === 'ふつう') course = 'Normal';
+  else if (diff === 'むずかしい') course = 'Hard';
+  else if (diff === 'おに裏') { course = 'Edit'; levelUra = true; }
+  else if (diff === 'おに') {
+    if (/\(裏譜面\)$/.test(title)) { course = 'Edit'; title = title.replace(/\(裏譜面\)$/, ''); }
+  } else warns.push('難易度を判別できなかったため Oni にしました: ' + diff);
+
+  const bpm = opt.bpm || firstBpm || '120';
+  if (!opt.bpm && !firstBpm) warns.push('BPM が見つからなかったため 120 にしました');
+  const level = parseInt(info.level, 10);
+  const spNames = { d: 'denden', b: 'suzudon', p: 'potato' };
+  const head = [];
+  head.push('TITLE:' + title);
+  head.push('BPM:' + bpm);
+  head.push('WAVE:' + (opt.wave || ''));
+  head.push('OFFSET:' + (opt.offset || '0'));
+  if (levelUra) head.push('LEVELURA:1');
+  if (sp.size) {
+    const first = [...sp][0];
+    head.push('SPROLL:' + spNames[first]);
+    if (sp.size > 1) warns.push('種類の違う特殊連打が混ざっています（SPROLL は1種類しか指定できません）');
+  }
+  head.push('');
+  head.push('COURSE:' + course);
+  head.push('LEVEL:' + (isNaN(level) ? (info.level || 0) : level));
+  if (balloons.length) head.push('BALLOON:' + balloons.join(','));
+  head.push('');
+  head.push('#START');
+  const lines = head.concat(body, ['#END', '']);
+  return { tja: lines.join('\r\n'), warns };
+}
+
+if (typeof module !== 'undefined') module.exports = { donscoreToTja };
+
+// ---- UI ----
+if (typeof document !== 'undefined') {
+  const $ = id => document.getElementById(id);
+  const src = $('src'), dst = $('dst'), status = $('status'), warnsEl = $('warns');
+
+  function run() {
+    const r = donscoreToTja(src.value, {
+      cond: $('cond').value.trim(), offset: $('offset').value.trim(),
+      wave: $('wave').value.trim(), bpm: $('bpm').value.trim()
+    });
+    dst.value = r.tja;
+    warnsEl.innerHTML = '';
+    r.warns.forEach(w => { const li = document.createElement('li'); li.textContent = w; warnsEl.appendChild(li); });
+  }
+
+  async function loadFile(file) {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47) {
+      const dv = new DataView(buf.buffer);
+      let off = 8;
+      while (off + 12 <= buf.length) {
+        const len = dv.getUint32(off);
+        const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+        if (type === 'dsCr') {
+          src.value = new TextDecoder('utf-16le').decode(buf.slice(off + 8, off + 8 + len)).replace(/^\uFEFF/, '');
+          status.textContent = file.name + ' から dsCr チャンクを読み込みました';
+          run();
+          return;
+        }
+        if (type === 'IEND') break;
+        off += 12 + len;
+      }
+      status.textContent = 'この PNG には dsCr チャンクがありません';
+      return;
+    }
+    src.value = new TextDecoder('utf-8').decode(buf).replace(/^\uFEFF/, '');
+    status.textContent = file.name + ' を読み込みました';
+    run();
+  }
+
+  $('pick').addEventListener('click', () => $('file').click());
+  $('file').addEventListener('change', e => { if (e.target.files[0]) loadFile(e.target.files[0]); });
+  src.addEventListener('input', run);
+  ['cond', 'offset', 'wave', 'bpm'].forEach(id => $(id).addEventListener('input', run));
+  src.addEventListener('dragover', e => { e.preventDefault(); src.classList.add('drag'); });
+  src.addEventListener('dragleave', () => src.classList.remove('drag'));
+  src.addEventListener('drop', e => {
+    e.preventDefault(); src.classList.remove('drag');
+    if (e.dataTransfer.files[0]) loadFile(e.dataTransfer.files[0]);
+  });
+  $('copy').addEventListener('click', async () => {
+    try { await navigator.clipboard.writeText(dst.value); status.textContent = 'コピーしました'; }
+    catch (e) { dst.select(); document.execCommand('copy'); status.textContent = 'コピーしました'; }
+  });
+  $('save').addEventListener('click', () => {
+    if (!dst.value) return;
+    const parts = $('bom').checked ? ['\uFEFF', dst.value] : [dst.value];
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(parts, { type: 'text/plain;charset=utf-8' }));
+    const m = dst.value.match(/^TITLE:(.*)$/m);
+    a.download = ((m && m[1].trim()) || 'chart').replace(/[\\/:*?"<>|]/g, '_') + '.tja';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  });
+}
+</script>
+</body>
+</html>
